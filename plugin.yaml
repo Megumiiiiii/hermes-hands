@@ -1,0 +1,37 @@
+name: hermes-hands
+version: 0.1.0
+manifest_version: 2
+description: Give your VPS Hermes Agent hands on your Windows/desktop PC over an outbound WebSocket relay with one hands_exec tool
+author: Megumii
+license: MIT
+homepage: https://github.com/Megumiiiiii/hermes-hands
+tags: [computer-use, windows, desktop, remote, automation, node]
+provides_tools:
+  - hands_exec
+  - hands_devices
+provides_hooks:
+  - pre_tool_call
+requires_hermes: ">=0.21.6"
+python_dependencies:
+  - "websockets>=12.0"
+config_schema:
+  relay_host:
+    type: str
+    default: "0.0.0.0"
+    description: Bind address for the WebSocket relay server on the Hermes host (use 127.0.0.1 if behind Caddy/Nginx WSS reverse proxy).
+  relay_port:
+    type: int
+    default: 18765
+    description: Port for the WebSocket relay server on the Hermes host.
+  relay_token:
+    type: str
+    default: ""
+    description: Shared secret token required by laptop nodes to connect. Can also be set via HERMES_HANDS_TOKEN in ~/.hermes/.env.
+  require_approval:
+    type: bool
+    default: true
+    description: Require user approval before every hands_exec script runs on the connected PC.
+  allow_shell:
+    type: bool
+    default: true
+    description: Allow scripts on the remote PC to call shell() (PowerShell/cmd).
