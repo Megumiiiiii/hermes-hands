@@ -15,6 +15,7 @@ import base64
 import json
 import logging
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -86,6 +87,23 @@ class _ConnectedNode:
         self.last_seen = time.time()
 
 
+def _relay_in_use(host: str, port: int, timeout: float = 0.3) -> bool:
+    """True when another Hermes process already serves the relay on host:port.
+
+    Every Hermes process that loads this plugin calls ``register()``, which starts
+    the relay eagerly. Only the first process can bind; the rest used to log
+    ``relay failed to bind ... address already in use`` on every start (cron
+    workers, subagents, CLI runs), which floods errors.log. Probing first keeps
+    the owner unchanged and turns the expected case into a single info line.
+    """
+    probe_host = "127.0.0.1" if host in ("", "0.0.0.0", "::", "*") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 class _HandsRelay:
     """Embedded asyncio WebSocket server running in a daemon thread."""
 
@@ -100,15 +118,32 @@ class _HandsRelay:
         self._ready = threading.Event()
         self._start_error: Optional[str] = None
         self._exec_lock = threading.Lock()
+        self._external = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
+            return
+        if _relay_in_use(self.host, self.port):
+            self._external = True
+            log.debug(
+                "hermes-hands relay already served on ws://%s:%s by another Hermes "
+                "process; not binding from pid %s",
+                self.host, self.port, os.getpid(),
+            )
             return
         self._thread = threading.Thread(target=self._run_loop, name="hermes-hands-relay", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=5.0)
         if self._start_error:
-            log.error("hermes-hands relay failed to bind %s:%s: %s", self.host, self.port, self._start_error)
+            if "address already in use" in self._start_error.lower():
+                # Raced with another process that bound between probe and bind.
+                self._external = True
+                log.info(
+                    "hermes-hands relay on ws://%s:%s is owned by another Hermes process",
+                    self.host, self.port,
+                )
+            else:
+                log.error("hermes-hands relay failed to bind %s:%s: %s", self.host, self.port, self._start_error)
         else:
             log.info("hermes-hands relay listening on ws://%s:%s", self.host, self.port)
 
@@ -319,14 +354,29 @@ EXEC_SCHEMA = {
 }
 
 
+def _external_note(relay: _HandsRelay) -> str:
+    return (
+        f"relay ws://{relay.host}:{relay.port} is served by another Hermes process "
+        f"(the gateway); this process ({os.getpid()}) does not own it"
+    )
+
+
 def hands_devices(args: Dict[str, Any], **kwargs: Any) -> str:
     relay = _ensure_relay()
     nodes = relay.list_nodes()
-    return json.dumps({"online": len(nodes), "devices": nodes}, ensure_ascii=False, indent=2)
+    payload: Dict[str, Any] = {"online": len(nodes), "devices": nodes}
+    if getattr(relay, "_external", False):
+        payload["note"] = _external_note(relay) + "; run hands tools from the gateway session"
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def hands_exec(args: Dict[str, Any], **kwargs: Any) -> str:
     relay = _ensure_relay()
+    if getattr(relay, "_external", False):
+        return json.dumps({
+            "ok": False,
+            "error": _external_note(relay) + "; run hands_exec from the gateway session instead",
+        })
     code = str(args.get("code") or "")
     if not code.strip():
         return json.dumps({"ok": False, "error": "Empty code."})
@@ -349,7 +399,11 @@ def hands_exec(args: Dict[str, Any], **kwargs: Any) -> str:
     for idx, b64 in enumerate(res.get("screenshots") or []):
         try:
             raw = base64.b64decode(b64)
-            out_dir = Path(tempfile.gettempdir()) / "hermes-hands-screens"
+            # Screenshots are delivered to clients as MEDIA, and the media route only
+            # serves Hermes cache roots, so never write them under the temp/scratch dir.
+            out_dir = Path(os.path.expanduser("~/.hermes/cache/screenshots")) / "hermes-hands"
+            if not out_dir.parent.is_dir():
+                out_dir = Path(tempfile.gettempdir()) / "hermes-hands-screens"
             out_dir.mkdir(parents=True, exist_ok=True)
             img_path = out_dir / f"screen_{int(time.time())}_{idx}.jpg"
             img_path.write_bytes(raw)
