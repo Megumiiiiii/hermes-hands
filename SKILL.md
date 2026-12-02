@@ -16,17 +16,32 @@ Use `hands_devices` to check which PCs are currently connected, and `hands_exec`
 - `focus_window(title_substring)` -> brings matching window to foreground, returns `bool`
 - `screen(max_items=80)` -> reads visible UI elements of the foreground window via Windows UIAutomation (falls back to `windows()` if `uiautomation` is not installed). Each item has `{"name", "type", "rect": [l, t, r, b], "center": [x, y]}`.
 - `screenshot(region=None, max_width=1280)` -> captures the screen (or `[l, t, r, b]` region), encodes JPEG, and returns it attached to the tool result so you can visually inspect it.
+- `screenshot_fast(region=None, max_width=1280, quality=72)` -> low-latency 720p JPEG capture (uses `mss` when available, falls back to Pillow).
+- `screenshot_burst(count=3, interval=0.2, region=None, max_width=960, quality=70)` -> captures `count` (1–6) sequential frames spaced by `interval` seconds to observe motion, animations, or game state changes.
 
-### Mouse & Keyboard
+### Mouse, Keyboard & Action Chunking
 - `click(x, y, button="left")` -> left/right/middle click at `(x, y)`
 - `double_click(x, y)` -> double left-click at `(x, y)`
 - `right_click(x, y)` -> right-click at `(x, y)`
 - `move(x, y)` -> move cursor to `(x, y)`
+- `move_rel(dx, dy, steps=1, duration=0.0)` -> relative mouse movement via Win32 `SendInput` (works in 3D games / locked-cursor apps)
 - `drag(x1, y1, x2, y2, duration=0.25)` -> drag from `(x1, y1)` to `(x2, y2)`
 - `scroll(clicks, x=None, y=None)` -> positive = scroll up, negative = scroll down
 - `type_text(text)` -> types Unicode text (fast via clipboard paste or SendInput)
 - `press(key)` -> press a single key (`"enter"`, `"tab"`, `"esc"`, `"backspace"`, `"space"`, `"up"`, `"down"`, `"left"`, `"right"`, `"f1"`..`"f12"`, `"win"`, `"a"`..`"z"`, `"0"`..`"9"`)
+- `key_down(key)` / `key_up(key)` -> press or release a key with hardware scan code
+- `hold_key(key, ms=300)` -> hold a key for `ms` milliseconds and release safely
 - `hotkey(*keys)` -> e.g. `hotkey("ctrl", "c")`, `hotkey("alt", "tab")`, `hotkey("win", "d")`
+- `run_chunk(actions, keep_held=False)` -> Lumine 2–style local timeline executor. Runs a list of action dicts in one round-trip with tight local timing (zero network lag between steps) and auto-releases held keys on exit:
+  - `{"type": "key_hold", "key": "w", "ms": 800}`
+  - `{"type": "key_tap", "key": "e", "ms": 50}`
+  - `{"type": "key_down", "key": "shift"}` / `{"type": "key_up", "key": "shift"}`
+  - `{"type": "mouse_move", "x": 0.5, "y": 0.5}` (accepts normalized `0.0..1.0` or pixel coords)
+  - `{"type": "mouse_move_rel", "dx": 120, "dy": -20, "steps": 4, "ms": 80}`
+  - `{"type": "mouse_click", "button": "left", "x": 0.5, "y": 0.5}` (`x`/`y` optional)
+  - `{"type": "scroll", "clicks": -3}`
+  - `{"type": "type_text", "text": "hello"}`
+  - `{"type": "wait", "ms": 200}`
 
 ### Apps, Clipboard & Shell
 - `open_app(target)` -> opens an executable, URL, or file via Windows ShellExecute (`open_app("notepad")`, `open_app("https://example.com")`)
@@ -37,5 +52,10 @@ Use `hands_devices` to check which PCs are currently connected, and `hands_exec`
 ## Best Practices
 1. Start by checking `windows()` or `screenshot()` before clicking blindly.
 2. Prefer `focus_window(...)` + `hotkey(...)` or `screen()` element centers over guessing coordinates.
-3. Combine multiple quick steps into one `hands_exec` script and `print(...)` what you need back.
+3. Combine multiple quick steps into one `hands_exec` script (or `run_chunk(...)` for tight timing) and `print(...)` what you need back.
 4. Never type passwords, 2FA codes, seed phrases, or perform destructive/financial actions without explicit user confirmation.
+
+## SASH Memory Pattern (Long Desktop / Game Sessions)
+Borrowing Lumine 2's two-timescale **SASH** (*Sliding-And-Sawtooth Hybrid*) pattern keeps your context window fast and sharp during multi-step tasks:
+- **Upper Sash (Episodic Goal):** Keep a concise 1–2 line summary of the current objective and completed milestones in your reasoning (e.g., *"Goal: Craft iron pickaxe — currently at furnace UI"*).
+- **Lower Sash (Recent Observations):** Only rely on the latest 1–2 `screenshot_fast()` / `screenshot_burst()` captures for immediate spatial decisions. Once an action chunk finishes, summarize what changed in text and move on instead of re-referencing stale screenshots.

@@ -38,6 +38,7 @@ if IS_WINDOWS:
     MOUSEEVENTF_MIDDLEUP = 0x0040
     MOUSEEVENTF_WHEEL = 0x0800
 
+    INPUT_MOUSE = 0
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
@@ -223,6 +224,36 @@ def move(x: int, y: int) -> None:
         user32.SetCursorPos(int(x), int(y))
 
 
+def move_rel(dx: int, dy: int, steps: int = 1, duration: float = 0.0) -> None:
+    """Relative mouse movement via Win32 SendInput (works in 3D games / locked-cursor apps)."""
+    if not IS_WINDOWS:
+        return
+    steps = max(1, int(steps))
+    total_dx = int(dx)
+    total_dy = int(dy)
+    acc_x = 0.0
+    acc_y = 0.0
+    sent_x = 0
+    sent_y = 0
+    step_delay = max(0.0, float(duration)) / steps if duration > 0 else 0.0
+
+    for i in range(1, steps + 1):
+        target_x = round(total_dx * (i / steps))
+        target_y = round(total_dy * (i / steps))
+        step_dx = int(target_x - sent_x)
+        step_dy = int(target_y - sent_y)
+        sent_x += step_dx
+        sent_y += step_dy
+        if step_dx != 0 or step_dy != 0:
+            inp = INPUT(
+                type=INPUT_MOUSE,
+                mi=MOUSEINPUT(dx=step_dx, dy=step_dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0),
+            )
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        if step_delay > 0 and i < steps:
+            time.sleep(step_delay)
+
+
 def click(x: int, y: int, button: str = "left") -> None:
     if not IS_WINDOWS:
         return
@@ -273,21 +304,50 @@ def scroll(clicks: int, x: Optional[int] = None, y: Optional[int] = None) -> Non
     user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(clicks) * 120, 0)
 
 
+def _resolve_vk(key: str) -> int:
+    k = key.strip().lower()
+    vk = VK_MAP.get(k)
+    if vk is None:
+        raise ValueError(f"Unknown key: {key}")
+    return vk
+
+
 def _send_vk(vk: int, key_up: bool = False) -> None:
+    scan = user32.MapVirtualKeyW(vk, 0)
     inp = INPUT(
         type=INPUT_KEYBOARD,
-        ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP if key_up else 0, time=0, dwExtraInfo=0),
+        ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP if key_up else 0, time=0, dwExtraInfo=0),
     )
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def key_down(key: str) -> None:
+    if not IS_WINDOWS:
+        return
+    _send_vk(_resolve_vk(key), False)
+
+
+def key_up(key: str) -> None:
+    if not IS_WINDOWS:
+        return
+    _send_vk(_resolve_vk(key), True)
+
+
+def hold_key(key: str, ms: int = 300) -> None:
+    if not IS_WINDOWS:
+        return
+    vk = _resolve_vk(key)
+    _send_vk(vk, False)
+    try:
+        time.sleep(max(0, int(ms)) / 1000.0)
+    finally:
+        _send_vk(vk, True)
 
 
 def press(key: str) -> None:
     if not IS_WINDOWS:
         return
-    k = key.strip().lower()
-    vk = VK_MAP.get(k)
-    if vk is None:
-        raise ValueError(f"Unknown key: {key}")
+    vk = _resolve_vk(key)
     _send_vk(vk, False)
     time.sleep(0.02)
     _send_vk(vk, True)
@@ -352,14 +412,107 @@ def clipboard_set(text: str) -> None:
     )
 
 
+def _resolve_xy(x: float, y: float) -> Tuple[int, int]:
+    fx, fy = float(x), float(y)
+    if 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0:
+        w, h = screen_size()
+        return int(fx * max(1, w - 1)), int(fy * max(1, h - 1))
+    return int(fx), int(fy)
+
+
+def run_chunk(actions: List[Dict[str, Any]], keep_held: bool = False) -> int:
+    """Execute a Lumine 2-style action chunk locally with tight timing and safe key release."""
+    held_vks: List[int] = []
+    executed = 0
+    try:
+        for act in actions:
+            kind = str(act.get("type", "")).lower()
+            if kind == "wait":
+                time.sleep(max(0, int(act.get("ms", 100))) / 1000.0)
+            elif kind == "key_tap":
+                vk = _resolve_vk(str(act.get("key", "")))
+                if IS_WINDOWS:
+                    _send_vk(vk, False)
+                    time.sleep(max(10, int(act.get("ms", 50))) / 1000.0)
+                    _send_vk(vk, True)
+            elif kind == "key_hold":
+                hold_key(str(act.get("key", "")), ms=max(20, int(act.get("ms", 300))))
+            elif kind == "key_down":
+                vk = _resolve_vk(str(act.get("key", "")))
+                if IS_WINDOWS:
+                    _send_vk(vk, False)
+                    if vk not in held_vks:
+                        held_vks.append(vk)
+            elif kind == "key_up":
+                vk = _resolve_vk(str(act.get("key", "")))
+                if IS_WINDOWS:
+                    _send_vk(vk, True)
+                if vk in held_vks:
+                    held_vks.remove(vk)
+            elif kind == "mouse_move":
+                px, py = _resolve_xy(act.get("x", 0.5), act.get("y", 0.5))
+                move(px, py)
+            elif kind == "mouse_move_rel":
+                move_rel(
+                    int(act.get("dx", 0)),
+                    int(act.get("dy", 0)),
+                    steps=int(act.get("steps", 1)),
+                    duration=max(0, int(act.get("ms", 0))) / 1000.0,
+                )
+            elif kind == "mouse_click":
+                btn = str(act.get("button", "left")).lower()
+                if "x" in act and "y" in act:
+                    px, py = _resolve_xy(act["x"], act["y"])
+                    click(px, py, button=btn)
+                elif IS_WINDOWS:
+                    if btn == "right":
+                        down, up = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+                    elif btn == "middle":
+                        down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+                    else:
+                        down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+                    user32.mouse_event(down, 0, 0, 0, 0)
+                    time.sleep(0.02)
+                    user32.mouse_event(up, 0, 0, 0, 0)
+            elif kind == "scroll":
+                px = py = None
+                if "x" in act and "y" in act:
+                    px, py = _resolve_xy(act["x"], act["y"])
+                scroll(int(act.get("clicks", 0)), x=px, y=py)
+            elif kind == "type_text":
+                type_text(str(act.get("text", "")))
+            executed += 1
+    finally:
+        if not keep_held and IS_WINDOWS:
+            for vk in reversed(held_vks):
+                try:
+                    _send_vk(vk, True)
+                except Exception:
+                    pass
+    return executed
+
+
 def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) -> Dict[str, Any]:
-    def screenshot(region: Optional[List[int]] = None, max_width: int = 1280, quality: int = 80) -> str:
-        from PIL import ImageGrab
+    def _grab_image(region: Optional[List[int]] = None):
+        from PIL import Image, ImageGrab
 
         bbox = tuple(int(v) for v in region) if region and len(region) == 4 else None
-        img = ImageGrab.grab(bbox=bbox)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
+        try:
+            import mss
+
+            with mss.mss() as sct:
+                if bbox:
+                    mon = {"left": bbox[0], "top": bbox[1], "width": max(1, bbox[2] - bbox[0]), "height": max(1, bbox[3] - bbox[1])}
+                else:
+                    mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                raw = sct.grab(mon)
+                return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            img = ImageGrab.grab(bbox=bbox)
+            return img.convert("RGB") if img.mode != "RGB" else img
+
+    def screenshot(region: Optional[List[int]] = None, max_width: int = 1280, quality: int = 80) -> str:
+        img = _grab_image(region)
         if max_width and img.width > max_width:
             ratio = max_width / float(img.width)
             img = img.resize((max_width, max(1, int(img.height * ratio))))
@@ -368,6 +521,34 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) ->
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         screenshot_sink.append(b64)
         return f"screenshot captured ({img.width}x{img.height})"
+
+    def screenshot_fast(region: Optional[List[int]] = None, max_width: int = 1280, quality: int = 72) -> str:
+        from PIL import Image
+
+        img = _grab_image(region)
+        if max_width and img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        screenshot_sink.append(b64)
+        return f"fast screenshot captured ({img.width}x{img.height})"
+
+    def screenshot_burst(
+        count: int = 3,
+        interval: float = 0.2,
+        region: Optional[List[int]] = None,
+        max_width: int = 960,
+        quality: int = 70,
+    ) -> str:
+        n = max(1, min(6, int(count)))
+        delay = max(0.05, float(interval))
+        for i in range(n):
+            screenshot_fast(region=region, max_width=max_width, quality=quality)
+            if i < n - 1:
+                time.sleep(delay)
+        return f"burst captured ({n} frames @ {delay:.2f}s)"
 
     def shell(cmd: str, timeout: int = 30) -> Dict[str, Any]:
         if not allow_shell:
@@ -383,15 +564,22 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) ->
         "focus_window": focus_window,
         "screen": screen,
         "screenshot": screenshot,
+        "screenshot_fast": screenshot_fast,
+        "screenshot_burst": screenshot_burst,
         "move": move,
+        "move_rel": move_rel,
         "click": click,
         "double_click": double_click,
         "right_click": right_click,
         "drag": drag,
         "scroll": scroll,
         "press": press,
+        "key_down": key_down,
+        "key_up": key_up,
+        "hold_key": hold_key,
         "hotkey": hotkey,
         "type_text": type_text,
+        "run_chunk": run_chunk,
         "open_app": open_app,
         "clipboard_get": clipboard_get,
         "clipboard_set": clipboard_set,

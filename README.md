@@ -6,11 +6,12 @@ Your laptop connects **outbound** over an authenticated WebSocket to your VPS He
 
 ## Features
 - **`hands_exec(code=...)`** — single-tool Python automation with pre-imported desktop helpers:
-  - `screenshot()` (attached automatically to Hermes as an image!)
+  - `screenshot()`, `screenshot_fast()`, `screenshot_burst(count, interval)` (720p JPEG attached automatically to Hermes!)
   - `screen()` (Windows UIAutomation accessibility tree)
   - `windows()`, `active_window()`, `focus_window(title)`
-  - `click(x, y)`, `double_click(x, y)`, `right_click(x, y)`, `move(x, y)`, `drag(...)`, `scroll(...)`
-  - `type_text(text)` (Unicode-safe Win32 `SendInput`), `press(key)`, `hotkey(*keys)`
+  - `click(x, y)`, `double_click(x, y)`, `right_click(x, y)`, `move(x, y)`, `move_rel(dx, dy)`, `drag(...)`, `scroll(...)`
+  - `type_text(text)` (Unicode-safe Win32 `SendInput`), `press(key)`, `key_down(key)`, `key_up(key)`, `hold_key(key, ms)`, `hotkey(*keys)`
+  - `run_chunk(actions)` (Lumine 2–style local action-chunking / timeline execution with zero per-step network lag)
   - `open_app(target)`, `clipboard_get()`, `clipboard_set(text)`, `shell(cmd)`, `wait(sec)`
 - **`hands_devices`** — lists all online PCs connected to your Hermes VPS.
 - **Built-in Approval Safety** — `pre_tool_call` hook asks for confirmation before every `hands_exec` (works in Icyteru, HermesMate, Telegram, and CLI!).
