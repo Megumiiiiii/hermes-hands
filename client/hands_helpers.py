@@ -9,10 +9,13 @@ import base64
 import ctypes
 import ctypes.wintypes as wt
 import io
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
@@ -492,6 +495,392 @@ def run_chunk(actions: List[Dict[str, Any]], keep_held: bool = False) -> int:
     return executed
 
 
+# ---------------------------------------------------------------------------
+# Background processes
+#
+# shell() is blocking and capped at 30 s, so long jobs (renders, encodes,
+# installers) used to need Start-Process + a hand-written log file + manual
+# polling. These helpers keep the job registry on disk so it survives across
+# hands_exec calls (and even a node restart).
+# ---------------------------------------------------------------------------
+
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _bg_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(), "hermes-hands-bg")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _bg_index_path() -> str:
+    return os.path.join(_bg_dir(), "index.json")
+
+
+def _bg_load() -> Dict[str, Dict[str, Any]]:
+    try:
+        with open(_bg_index_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _bg_save(data: Dict[str, Dict[str, Any]]) -> None:
+    try:
+        path = _bg_index_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            kernel32.OpenProcess.restype = wt.HANDLE
+            kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+            kernel32.CloseHandle.argtypes = [wt.HANDLE]
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = wt.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == _STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def _bg_tail(path: str, lines: int = 40, max_bytes: int = 20000) -> str:
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            raw = fh.read()
+        text = raw.decode("utf-8", "replace")
+        parts = text.splitlines()
+        return "\n".join(parts[-max(1, int(lines)):])
+    except Exception:
+        return ""
+
+
+def bg_start(cmd: str, name: Optional[str] = None, cwd: Optional[str] = None) -> Dict[str, Any]:
+    """Run a command detached and return a handle for bg_status/bg_wait/bg_kill.
+
+    Output (stdout+stderr) is appended to a log file; the exit code is written
+    to a sidecar file so it can be read even after the process is gone.
+    """
+    job_id = (name or ("bg-" + uuid.uuid4().hex[:8])).strip()
+    log_path = os.path.join(_bg_dir(), job_id + ".log")
+    exit_path = os.path.join(_bg_dir(), job_id + ".exit")
+    for p in (log_path, exit_path):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+    out = open(log_path, "ab")
+    try:
+        if IS_WINDOWS:
+            q_exit = exit_path.replace("'", "''")
+            wrapped = (
+                "$ErrorActionPreference='Continue'; & { " + cmd + " }; "
+                "$ec=$LASTEXITCODE; if($null -eq $ec){$ec=0}; "
+                "Set-Content -LiteralPath '" + q_exit + "' -Value $ec"
+            )
+            argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", wrapped]
+            flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+            proc = subprocess.Popen(
+                argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                creationflags=flags, close_fds=True,
+            )
+        else:
+            q_exit = exit_path.replace("'", "'\\''")
+            wrapped = cmd + "; echo $? > '" + q_exit + "'"
+            proc = subprocess.Popen(
+                ["sh", "-c", wrapped], cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+            )
+    finally:
+        out.close()
+
+    data = _bg_load()
+    data[job_id] = {
+        "id": job_id,
+        "pid": int(proc.pid),
+        "cmd": cmd,
+        "cwd": cwd or os.getcwd(),
+        "log": log_path,
+        "exit_file": exit_path,
+        "started": time.time(),
+    }
+    _bg_save(data)
+    return {"id": job_id, "pid": int(proc.pid), "log": log_path, "running": True}
+
+
+def bg_status(job_id: str, tail_lines: int = 40) -> Dict[str, Any]:
+    data = _bg_load()
+    job = data.get(job_id)
+    if not job:
+        return {"ok": False, "error": f"unknown job '{job_id}'", "known": sorted(data.keys())}
+    pid = int(job.get("pid") or 0)
+    running = _pid_alive(pid)
+    exit_code: Optional[int] = None
+    if not running:
+        try:
+            with open(job["exit_file"], "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read().strip()
+            exit_code = int(raw.splitlines()[-1]) if raw else None
+        except Exception:
+            exit_code = None
+    return {
+        "ok": True,
+        "id": job_id,
+        "pid": pid,
+        "running": running,
+        "exit_code": exit_code,
+        "elapsed_s": round(time.time() - float(job.get("started") or time.time()), 1),
+        "log": job.get("log"),
+        "tail": _bg_tail(job.get("log") or "", tail_lines),
+    }
+
+
+def bg_wait(job_id: str, timeout: float = 60.0, poll: float = 0.25) -> Dict[str, Any]:
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        st = bg_status(job_id, tail_lines=20)
+        if not st.get("ok") or not st.get("running"):
+            return st
+        if time.time() >= deadline:
+            st["timed_out"] = True
+            return st
+        time.sleep(max(0.05, float(poll)))
+
+
+def bg_log(job_id: str, lines: int = 200) -> Dict[str, Any]:
+    data = _bg_load()
+    job = data.get(job_id)
+    if not job:
+        return {"ok": False, "error": f"unknown job '{job_id}'"}
+    return {"ok": True, "id": job_id, "log": job.get("log"), "tail": _bg_tail(job.get("log") or "", lines, 200000)}
+
+
+def bg_kill(job_id: str) -> Dict[str, Any]:
+    data = _bg_load()
+    job = data.get(job_id)
+    if not job:
+        return {"ok": False, "error": f"unknown job '{job_id}'"}
+    pid = int(job.get("pid") or 0)
+    killed = False
+    if pid and _pid_alive(pid):
+        try:
+            if IS_WINDOWS:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                               capture_output=True, text=True, timeout=20)
+            else:
+                os.kill(pid, 15)
+            killed = True
+        except Exception as exc:
+            return {"ok": False, "id": job_id, "pid": pid, "error": str(exc)}
+    return {"ok": True, "id": job_id, "pid": pid, "killed": killed,
+            "running": _pid_alive(pid)}
+
+
+def bg_list() -> List[Dict[str, Any]]:
+    data = _bg_load()
+    rows = []
+    for job_id in sorted(data.keys()):
+        st = bg_status(job_id, tail_lines=0)
+        rows.append({k: st.get(k) for k in ("id", "pid", "running", "exit_code", "elapsed_s")})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# UI Automation (element search instead of blind coordinates)
+# ---------------------------------------------------------------------------
+
+def _uia():
+    try:
+        import uiautomation as auto  # type: ignore
+        return auto
+    except Exception:
+        return None
+
+
+def _ctrl_kind(auto: Any, control_type: Optional[str]) -> Any:
+    if not control_type:
+        return None
+    name = str(control_type).strip()
+    if not name.lower().endswith("control"):
+        name += "Control"
+    return getattr(auto, name, None)
+
+
+def _rect_of(ctrl: Any) -> Dict[str, Any]:
+    try:
+        r = ctrl.BoundingRectangle
+        left, top, right, bottom = int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        return {}
+    return {
+        "left": left, "top": top, "right": right, "bottom": bottom,
+        "center": [(left + right) // 2, (top + bottom) // 2],
+    }
+
+
+def find_elements(
+    name: Optional[str] = None,
+    subname: Optional[str] = None,
+    control_type: Optional[str] = None,
+    window: Optional[str] = None,
+    depth: int = 10,
+    limit: int = 20,
+    timeout: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """Find UI elements by name/substring/type. Returns name, type, rect, center."""
+    auto = _uia()
+    if auto is None:
+        raise RuntimeError("uiautomation is not installed on this PC (pip install uiautomation)")
+
+    root = None
+    if window:
+        wc = auto.WindowControl(searchDepth=2, SubName=window)
+        if wc.Exists(maxSearchSeconds=max(0.5, float(timeout))):
+            root = wc
+    if root is None:
+        root = auto.GetRootControl()
+
+    ct = _ctrl_kind(auto, control_type)
+    results: List[Dict[str, Any]] = []
+    for index in range(1, max(1, int(limit)) + 1):
+        kwargs: Dict[str, Any] = {
+            "searchFromControl": root,
+            "searchDepth": max(1, int(depth)),
+            "foundIndex": index,
+        }
+        if name:
+            kwargs["Name"] = name
+        if subname:
+            kwargs["SubName"] = subname
+        if ct is not None:
+            kwargs["ControlType"] = ct
+        try:
+            ctrl = auto.Control(**kwargs)
+            if not ctrl.Exists(maxSearchSeconds=0.3 if results else max(0.3, float(timeout))):
+                break
+        except Exception:
+            break
+        try:
+            info = {
+                "name": ctrl.Name,
+                "type": ctrl.ControlTypeName,
+                "automation_id": ctrl.AutomationId,
+                "class": ctrl.ClassName,
+                "enabled": bool(ctrl.IsEnabled) if hasattr(ctrl, "IsEnabled") else None,
+                "offscreen": bool(ctrl.IsOffscreen) if hasattr(ctrl, "IsOffscreen") else None,
+            }
+        except Exception:
+            info = {"name": name, "type": control_type}
+        info.update(_rect_of(ctrl))
+        results.append(info)
+    return results
+
+
+def click_element(
+    name: Optional[str] = None,
+    subname: Optional[str] = None,
+    control_type: Optional[str] = None,
+    window: Optional[str] = None,
+    depth: int = 10,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    hits = find_elements(name=name, subname=subname, control_type=control_type,
+                         window=window, depth=depth, limit=1, timeout=timeout)
+    if not hits:
+        return {"ok": False, "error": "element not found",
+                "query": {"name": name, "subname": subname, "type": control_type, "window": window}}
+    target = hits[0]
+    center = target.get("center")
+    if not center:
+        return {"ok": False, "error": "element has no bounding rectangle", "element": target}
+    if window:
+        focus_window(window)
+        time.sleep(0.15)
+    click(int(center[0]), int(center[1]))
+    return {"ok": True, "clicked": target}
+
+
+def set_element_value(
+    value: str,
+    name: Optional[str] = None,
+    subname: Optional[str] = None,
+    control_type: Optional[str] = None,
+    window: Optional[str] = None,
+    depth: int = 10,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    auto = _uia()
+    if auto is None:
+        raise RuntimeError("uiautomation is not installed on this PC")
+    hits_ok = find_elements(name=name, subname=subname, control_type=control_type,
+                            window=window, depth=depth, limit=1, timeout=timeout)
+    if not hits_ok:
+        return {"ok": False, "error": "element not found"}
+    ct = _ctrl_kind(auto, control_type)
+    kwargs: Dict[str, Any] = {"searchFromControl": auto.GetRootControl(), "searchDepth": max(1, int(depth)), "foundIndex": 1}
+    if name:
+        kwargs["Name"] = name
+    if subname:
+        kwargs["SubName"] = subname
+    if ct is not None:
+        kwargs["ControlType"] = ct
+    ctrl = auto.Control(**kwargs)
+    try:
+        ctrl.GetValuePattern().SetValue(str(value))
+        return {"ok": True, "element": hits_ok[0], "value": value}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "element": hits_ok[0]}
+
+
+def wait_element(
+    name: Optional[str] = None,
+    subname: Optional[str] = None,
+    control_type: Optional[str] = None,
+    window: Optional[str] = None,
+    depth: int = 10,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    deadline = time.time() + max(0.1, float(timeout))
+    while True:
+        hits = find_elements(name=name, subname=subname, control_type=control_type,
+                             window=window, depth=depth, limit=1, timeout=0.4)
+        if hits:
+            return {"ok": True, "found": True, "element": hits[0]}
+        if time.time() >= deadline:
+            return {"ok": True, "found": False,
+                    "query": {"name": name, "subname": subname, "type": control_type, "window": window}}
+        time.sleep(0.25)
+
+
 def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) -> Dict[str, Any]:
     def _grab_image(region: Optional[List[int]] = None):
         from PIL import Image, ImageGrab
@@ -584,6 +973,16 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) ->
         "clipboard_get": clipboard_get,
         "clipboard_set": clipboard_set,
         "shell": shell,
+        "bg_start": bg_start,
+        "bg_status": bg_status,
+        "bg_wait": bg_wait,
+        "bg_log": bg_log,
+        "bg_kill": bg_kill,
+        "bg_list": bg_list,
+        "find_elements": find_elements,
+        "click_element": click_element,
+        "set_element_value": set_element_value,
+        "wait_element": wait_element,
         "wait": wait,
         "time": time,
     }
