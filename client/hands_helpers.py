@@ -762,7 +762,7 @@ def _rect_of(ctrl: Any) -> Dict[str, Any]:
     }
 
 
-def find_elements(
+def _find_controls(
     name: Optional[str] = None,
     subname: Optional[str] = None,
     control_type: Optional[str] = None,
@@ -770,12 +770,22 @@ def find_elements(
     depth: int = 10,
     limit: int = 20,
     timeout: float = 2.0,
-) -> List[Dict[str, Any]]:
-    """Find UI elements by name/substring/type. Returns name, type, rect, center."""
+) -> List[Any]:
+    """Traverse the UI tree and return matching control objects.
+
+    Uses GetChildren() BFS instead of Control(foundIndex=...): the latter
+    returns nothing for generic searches on this uiautomation build, while
+    child traversal works reliably.
+    """
     auto = _uia()
     if auto is None:
         raise RuntimeError("uiautomation is not installed on this PC (pip install uiautomation)")
     _uia_init()
+
+    wanted_type = None
+    if control_type:
+        t = str(control_type).strip().lower()
+        wanted_type = t if t.endswith("control") else t + "control"
 
     root = None
     if window:
@@ -785,40 +795,86 @@ def find_elements(
     if root is None:
         root = auto.GetRootControl()
 
-    ct = _ctrl_kind(auto, control_type)
-    results: List[Dict[str, Any]] = []
-    for index in range(1, max(1, int(limit)) + 1):
-        kwargs: Dict[str, Any] = {
-            "searchFromControl": root,
-            "searchDepth": max(1, int(depth)),
-            "foundIndex": index,
-        }
-        if name:
-            kwargs["Name"] = name
-        if subname:
-            kwargs["SubName"] = subname
-        if ct is not None:
-            kwargs["ControlType"] = ct
+    want_name = (name or "").strip().lower() or None
+    want_sub = (subname or "").strip().lower() or None
+    deadline = time.time() + max(0.3, float(timeout))
+    results: List[Any] = []
+    cap = max(1, int(limit))
+
+    def matches(ctrl: Any) -> bool:
         try:
-            ctrl = auto.Control(**kwargs)
-            if not ctrl.Exists(maxSearchSeconds=0.3 if results else max(0.3, float(timeout))):
-                break
+            cname = ctrl.Name or ""
         except Exception:
+            cname = ""
+        if want_name is not None and cname.strip().lower() != want_name:
+            return False
+        if want_sub is not None and want_sub not in cname.lower():
+            return False
+        if wanted_type is not None:
+            try:
+                ctype = (ctrl.ControlTypeName or "").lower()
+            except Exception:
+                ctype = ""
+            if ctype != wanted_type:
+                return False
+        return True
+
+    def walk(ctrl: Any, remaining: int) -> None:
+        if len(results) >= cap or remaining <= 0:
+            return
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            return
+        for child in children:
+            if matches(child):
+                results.append(child)
+                if len(results) >= cap:
+                    return
+            walk(child, remaining - 1)
+
+    while True:
+        results.clear()
+        walk(root, max(1, int(depth)))
+        if results or time.time() >= deadline:
             break
-        try:
-            info = {
-                "name": ctrl.Name,
-                "type": ctrl.ControlTypeName,
-                "automation_id": ctrl.AutomationId,
-                "class": ctrl.ClassName,
-                "enabled": bool(ctrl.IsEnabled) if hasattr(ctrl, "IsEnabled") else None,
-                "offscreen": bool(ctrl.IsOffscreen) if hasattr(ctrl, "IsOffscreen") else None,
-            }
-        except Exception:
-            info = {"name": name, "type": control_type}
-        info.update(_rect_of(ctrl))
-        results.append(info)
+        time.sleep(0.15)
     return results
+
+
+def _describe(ctrl: Any) -> Dict[str, Any]:
+    try:
+        info: Dict[str, Any] = {
+            "name": ctrl.Name,
+            "type": ctrl.ControlTypeName,
+            "automation_id": ctrl.AutomationId,
+            "class": ctrl.ClassName,
+            "enabled": bool(ctrl.IsEnabled),
+            "offscreen": bool(ctrl.IsOffscreen),
+        }
+    except Exception:
+        info = {}
+    info.update(_rect_of(ctrl))
+    return info
+
+
+def find_elements(
+    name: Optional[str] = None,
+    subname: Optional[str] = None,
+    control_type: Optional[str] = None,
+    window: Optional[str] = None,
+    depth: int = 10,
+    limit: int = 20,
+    timeout: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """Find UI elements by exact name, name substring, and/or control type."""
+    return [
+        _describe(c)
+        for c in _find_controls(
+            name=name, subname=subname, control_type=control_type, window=window,
+            depth=depth, limit=limit, timeout=timeout,
+        )
+    ]
 
 
 def click_element(
@@ -829,20 +885,27 @@ def click_element(
     depth: int = 10,
     timeout: float = 3.0,
 ) -> Dict[str, Any]:
-    hits = find_elements(name=name, subname=subname, control_type=control_type,
-                         window=window, depth=depth, limit=1, timeout=timeout)
+    """Click an element by its UI Automation identity instead of a coordinate."""
+    hits = _find_controls(name=name, subname=subname, control_type=control_type,
+                          window=window, depth=depth, limit=1, timeout=timeout)
     if not hits:
         return {"ok": False, "error": "element not found",
                 "query": {"name": name, "subname": subname, "type": control_type, "window": window}}
     target = hits[0]
-    center = target.get("center")
+    info = _describe(target)
+    try:
+        target.Click()
+        return {"ok": True, "method": "uia", "clicked": info}
+    except Exception:
+        pass
+    center = info.get("center")
     if not center:
-        return {"ok": False, "error": "element has no bounding rectangle", "element": target}
+        return {"ok": False, "error": "element has no bounding rectangle", "element": info}
     if window:
         focus_window(window)
         time.sleep(0.15)
     click(int(center[0]), int(center[1]))
-    return {"ok": True, "clicked": target}
+    return {"ok": True, "method": "coordinate", "clicked": info}
 
 
 def set_element_value(
@@ -854,28 +917,17 @@ def set_element_value(
     depth: int = 10,
     timeout: float = 3.0,
 ) -> Dict[str, Any]:
-    auto = _uia()
-    if auto is None:
-        raise RuntimeError("uiautomation is not installed on this PC")
-    _uia_init()
-    hits_ok = find_elements(name=name, subname=subname, control_type=control_type,
-                            window=window, depth=depth, limit=1, timeout=timeout)
-    if not hits_ok:
+    """Set an element's value through the UI Automation ValuePattern."""
+    hits = _find_controls(name=name, subname=subname, control_type=control_type,
+                          window=window, depth=depth, limit=1, timeout=timeout)
+    if not hits:
         return {"ok": False, "error": "element not found"}
-    ct = _ctrl_kind(auto, control_type)
-    kwargs: Dict[str, Any] = {"searchFromControl": auto.GetRootControl(), "searchDepth": max(1, int(depth)), "foundIndex": 1}
-    if name:
-        kwargs["Name"] = name
-    if subname:
-        kwargs["SubName"] = subname
-    if ct is not None:
-        kwargs["ControlType"] = ct
-    ctrl = auto.Control(**kwargs)
+    target = hits[0]
     try:
-        ctrl.GetValuePattern().SetValue(str(value))
-        return {"ok": True, "element": hits_ok[0], "value": value}
+        target.GetValuePattern().SetValue(str(value))
+        return {"ok": True, "method": "value_pattern", "element": _describe(target), "value": value}
     except Exception as exc:
-        return {"ok": False, "error": str(exc), "element": hits_ok[0]}
+        return {"ok": False, "error": str(exc), "element": _describe(target)}
 
 
 def wait_element(
@@ -886,12 +938,13 @@ def wait_element(
     depth: int = 10,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
+    """Poll until a matching element appears."""
     deadline = time.time() + max(0.1, float(timeout))
     while True:
-        hits = find_elements(name=name, subname=subname, control_type=control_type,
-                             window=window, depth=depth, limit=1, timeout=0.4)
+        hits = _find_controls(name=name, subname=subname, control_type=control_type,
+                              window=window, depth=depth, limit=1, timeout=0.5)
         if hits:
-            return {"ok": True, "found": True, "element": hits[0]}
+            return {"ok": True, "found": True, "element": _describe(hits[0])}
         if time.time() >= deadline:
             return {"ok": True, "found": False,
                     "query": {"name": name, "subname": subname, "type": control_type, "window": window}}
