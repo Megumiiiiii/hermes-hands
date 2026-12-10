@@ -726,6 +726,21 @@ def _uia():
         return None
 
 
+def _uia_init() -> None:
+    """Initialise COM for the calling thread.
+
+    hands_exec runs code on a worker thread, not the process main thread, so
+    UI Automation raises 'CoInitialize has not been called' unless COM is set
+    up first. S_FALSE / RPC_E_CHANGED_MODE are fine and ignored.
+    """
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    except Exception:
+        pass
+
+
 def _ctrl_kind(auto: Any, control_type: Optional[str]) -> Any:
     if not control_type:
         return None
@@ -760,6 +775,7 @@ def find_elements(
     auto = _uia()
     if auto is None:
         raise RuntimeError("uiautomation is not installed on this PC (pip install uiautomation)")
+    _uia_init()
 
     root = None
     if window:
@@ -841,6 +857,7 @@ def set_element_value(
     auto = _uia()
     if auto is None:
         raise RuntimeError("uiautomation is not installed on this PC")
+    _uia_init()
     hits_ok = find_elements(name=name, subname=subname, control_type=control_type,
                             window=window, depth=depth, limit=1, timeout=timeout)
     if not hits_ok:
