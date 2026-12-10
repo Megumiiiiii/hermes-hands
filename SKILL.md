@@ -49,11 +49,30 @@ Use `hands_devices` to check which PCs are currently connected, and `hands_exec`
 - `shell(cmd, timeout=30)` -> runs a PowerShell command on the PC and returns `{"code", "stdout", "stderr"}`
 - `wait(seconds)` -> sleep helper
 
+### Background Processes
+`shell()` blocks and is capped at 30 s, so use these for renders, encodes, installers or anything longer:
+- `bg_start(cmd, name=None, cwd=None)` -> runs detached, returns `{"id", "pid", "log", "running"}`. stdout+stderr go to one log file; the exit code is written to a sidecar file so it survives the process.
+- `bg_status(id, tail_lines=40)` -> `{"running", "exit_code", "elapsed_s", "tail"}`
+- `bg_wait(id, timeout=60)` -> blocks until the job exits (`timed_out: True` if it outlives the timeout)
+- `bg_log(id, lines=200)` -> larger tail of the log
+- `bg_kill(id)` -> kills the whole process tree (`taskkill /T /F`)
+- `bg_list()` -> all known jobs with status
+
+The registry is stored on disk, so a job started in one `hands_exec` call can be polled in the next one, or after the node restarts.
+
+### UI Automation (element-based targeting)
+Prefer these over blind coordinates whenever a window exposes accessible controls. Games and canvas UIs expose nothing, so keep `click(x, y)` for those.
+- `find_elements(name=None, subname=None, control_type=None, window=None, depth=10, limit=20, timeout=2)` -> `[{"name", "type", "automation_id", "class", "enabled", "offscreen", "rect", "center"}]`. `name` is exact (case-insensitive), `subname` is a substring, `control_type` accepts `"Button"`, `"Edit"`, `"Pane"`, ...
+- `click_element(name=..., subname=..., control_type=..., window=..., depth=10, timeout=3)` -> clicks through the element's own `Click()`, falling back to its centre coordinate
+- `set_element_value(value, name=..., ...)` -> sets a text/combo value through the UI Automation `ValuePattern`
+- `wait_element(name=..., timeout=15)` -> polls until the element appears
+
 ## Best Practices
 1. Start by checking `windows()` or `screenshot()` before clicking blindly.
-2. Prefer `focus_window(...)` + `hotkey(...)` or `screen()` element centers over guessing coordinates.
-3. Combine multiple quick steps into one `hands_exec` script (or `run_chunk(...)` for tight timing) and `print(...)` what you need back.
-4. Never type passwords, 2FA codes, seed phrases, or perform destructive/financial actions without explicit user confirmation.
+2. Prefer `find_elements` / `click_element` / `wait_element` over coordinates; use `focus_window(...)` + `hotkey(...)` or `screen()` element centres for UIs with no accessibility tree.
+3. Use `bg_start` + `bg_wait` for anything longer than ~25 s instead of fighting `shell()`'s timeout.
+4. Combine multiple quick steps into one `hands_exec` script (or `run_chunk(...)` for tight timing) and `print(...)` what you need back.
+5. Never type passwords, 2FA codes, seed phrases, or perform destructive/financial actions without explicit user confirmation.
 
 ## SASH Memory Pattern (Long Desktop / Game Sessions)
 Borrowing Lumine 2's two-timescale **SASH** (*Sliding-And-Sawtooth Hybrid*) pattern keeps your context window fast and sharp during multi-step tasks:
