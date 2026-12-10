@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -299,15 +300,38 @@ class _HandsRelay:
             return {"ok": False, "device": target.node_id, "error": str(exc)}
 
 
+# The relay lives in a daemon thread inside this process. Hermes re-registers
+# plugins (capability checks, plugin reloads) and a reloaded module starts with
+# _relay = None while the old thread still holds the port. The probe then sees
+# "port in use" and wrongly concludes another process owns it, which disables
+# the tools for this process. Keep the instance on `sys` so it survives module
+# reloads inside the same interpreter.
+_RELAY_ATTR = "_hermes_hands_relay_instance"
+
+
 def _ensure_relay() -> _HandsRelay:
     global _relay
     with _relay_lock:
-        if _relay is None:
-            host = str(_cfg("relay_host", "0.0.0.0"))
-            port = int(_cfg("relay_port", 18765))
-            token = str(_cfg("relay_token", ""))
-            _relay = _HandsRelay(host, port, token)
-            _relay.start()
+        if _relay is not None:
+            return _relay
+
+        cached = getattr(sys, _RELAY_ATTR, None)
+        # Duck-typing: after a module reload the class object is new, so an
+        # isinstance check against the old instance would fail.
+        if cached is not None and hasattr(cached, "list_nodes") and hasattr(cached, "_thread"):
+            thread = getattr(cached, "_thread", None)
+            if thread is None or thread.is_alive():
+                _relay = cached
+                return _relay
+
+        host = str(_cfg("relay_host", "0.0.0.0"))
+        port = int(_cfg("relay_port", 18765))
+        token = str(_cfg("relay_token", ""))
+        relay = _HandsRelay(host, port, token)
+        relay.start()
+        _relay = relay
+        if not relay._external:
+            setattr(sys, _RELAY_ATTR, relay)
         return _relay
 
 
