@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -951,7 +952,193 @@ def wait_element(
         time.sleep(0.25)
 
 
-def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) -> Dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Direct file ops (NOCA-style target filesystem helpers)
+# ---------------------------------------------------------------------------
+
+def _expand_path(path: str) -> str:
+    return os.path.abspath(os.path.expandvars(os.path.expanduser(str(path))))
+
+
+def read_file(path: str, max_bytes: int = 200_000, encoding: str = "utf-8") -> str:
+    """Read a text file directly without spawning PowerShell."""
+    abs_path = _expand_path(path)
+    limit = max(1, int(max_bytes))
+    with open(abs_path, "rb") as fh:
+        raw = fh.read(limit + 1)
+    truncated = len(raw) > limit
+    if truncated:
+        raw = raw[:limit]
+    text = raw.decode(encoding, errors="replace")
+    if truncated:
+        text += "\n... [truncated]"
+    return text
+
+
+def write_file(path: str, content: str, append: bool = False, encoding: str = "utf-8") -> Dict[str, Any]:
+    """Write or append a text file directly, creating parent directories if needed."""
+    abs_path = _expand_path(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    data = str(content).encode(encoding)
+    mode = "ab" if append else "wb"
+    with open(abs_path, mode) as fh:
+        fh.write(data)
+    return {"ok": True, "path": abs_path, "bytes": len(data)}
+
+
+def list_dir(path: str = ".", limit: int = 200) -> List[Dict[str, Any]]:
+    """List directory entries with name, is_dir, and size."""
+    abs_path = _expand_path(path)
+    max_items = max(1, int(limit))
+    entries: List[Dict[str, Any]] = []
+    with os.scandir(abs_path) as it:
+        for entry in it:
+            if len(entries) >= max_items:
+                break
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                size = 0 if is_dir else int(entry.stat(follow_symlinks=False).st_size)
+            except Exception:
+                is_dir = False
+                size = 0
+            entries.append({"name": entry.name, "is_dir": is_dir, "size": size})
+    entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Browser controller via CDP (Chrome DevTools Protocol)
+#
+# Launch Chrome/Edge with --remote-debugging-port=9222 to control tabs via
+# DOM/JS instead of guessing screenshot coordinates. Zero extra dependencies:
+# uses stdlib urllib + websockets (already in requirements.txt).
+# ---------------------------------------------------------------------------
+
+def _cdp_http_json(port: int, path: str, timeout: float = 3.0) -> Any:
+    url = f"http://127.0.0.1:{int(port)}{path}"
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def cdp_tabs(port: int = 9222) -> List[Dict[str, Any]]:
+    """List open page tabs exposed by a Chromium DevTools port."""
+    targets = _cdp_http_json(port, "/json/list")
+    tabs: List[Dict[str, Any]] = []
+    for t in targets:
+        if not isinstance(t, dict) or t.get("type") != "page":
+            continue
+        ws_url = t.get("webSocketDebuggerUrl")
+        if not ws_url:
+            continue
+        tabs.append({
+            "id": str(t.get("id", "")),
+            "title": str(t.get("title", "")),
+            "url": str(t.get("url", "")),
+            "ws_url": str(ws_url),
+        })
+    return tabs
+
+
+def _cdp_resolve_ws(tab: Optional[str], port: int) -> str:
+    tabs = cdp_tabs(port=port)
+    if not tabs:
+        raise RuntimeError(f"No CDP page tabs found on 127.0.0.1:{port} (start browser with --remote-debugging-port={port}).")
+    if not tab:
+        return tabs[0]["ws_url"]
+    needle = str(tab).lower()
+    for t in tabs:
+        if t["id"].lower() == needle or needle in t["title"].lower() or needle in t["url"].lower():
+            return t["ws_url"]
+    raise RuntimeError(f"No CDP tab matching {tab!r} on port {port}.")
+
+
+def _cdp_call(ws_url: str, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 10.0) -> Dict[str, Any]:
+    from websockets.sync.client import connect
+
+    payload = json.dumps({"id": 1, "method": method, "params": params or {}})
+    deadline = time.time() + max(1.0, float(timeout))
+    with connect(ws_url, open_timeout=timeout, close_timeout=2, max_size=8 * 1024 * 1024) as ws:
+        ws.send(payload)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP call '{method}' timed out.")
+            raw = ws.recv(timeout=remaining)
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error in '{method}': {msg['error']}")
+                return msg.get("result", {})
+
+
+def cdp_eval(
+    js: str,
+    tab: Optional[str] = None,
+    port: int = 9222,
+    await_promise: bool = True,
+    timeout: float = 10.0,
+) -> Any:
+    """Evaluate JavaScript in a Chromium tab via CDP Runtime.evaluate."""
+    ws_url = _cdp_resolve_ws(tab, port)
+    res = _cdp_call(
+        ws_url,
+        "Runtime.evaluate",
+        {"expression": str(js), "returnByValue": True, "awaitPromise": bool(await_promise)},
+        timeout=timeout,
+    )
+    if "exceptionDetails" in res:
+        det = res["exceptionDetails"]
+        desc = det.get("exception", {}).get("description") or det.get("text") or str(det)
+        raise RuntimeError(f"JS exception: {desc}")
+    return res.get("result", {}).get("value")
+
+
+def cdp_navigate(url: str, tab: Optional[str] = None, port: int = 9222, wait_sec: float = 1.0) -> Dict[str, Any]:
+    """Navigate a Chromium tab to a URL via CDP Page.navigate."""
+    ws_url = _cdp_resolve_ws(tab, port)
+    res = _cdp_call(ws_url, "Page.navigate", {"url": str(url)})
+    if wait_sec and wait_sec > 0:
+        time.sleep(float(wait_sec))
+    return res
+
+
+def cdp_click(selector: str, tab: Optional[str] = None, port: int = 9222) -> Dict[str, Any]:
+    """Scroll an element into view and click it via DOM querySelector."""
+    sel_json = json.dumps(str(selector))
+    js = (
+        f"(() => {{ const el = document.querySelector({sel_json}); "
+        "if (!el) return {ok: false, error: 'selector not found'}; "
+        "el.scrollIntoView({block: 'center', inline: 'center'}); "
+        "el.click(); "
+        "return {ok: true, tag: el.tagName, text: (el.innerText || el.value || '').slice(0, 120)}; })()"
+    )
+    return cdp_eval(js, tab=tab, port=port, await_promise=False)
+
+
+def cdp_text(selector: str = "body", tab: Optional[str] = None, port: int = 9222, max_chars: int = 12000) -> str:
+    """Extract innerText of a DOM element via CDP."""
+    sel_json = json.dumps(str(selector))
+    limit = max(1, int(max_chars))
+    js = (
+        f"(() => {{ const el = document.querySelector({sel_json}); "
+        f"if (!el) return ''; return (el.innerText || '').slice(0, {limit}); }})()"
+    )
+    val = cdp_eval(js, tab=tab, port=port, await_promise=False)
+    return str(val or "")
+
+
+_READ_ONLY_BLOCKED = {
+    "move", "move_rel", "click", "double_click", "right_click", "drag", "scroll",
+    "press", "key_down", "key_up", "hold_key", "hotkey", "type_text", "run_chunk",
+    "open_app", "clipboard_set", "shell", "bg_start", "bg_kill",
+    "click_element", "set_element_value", "write_file",
+    "cdp_navigate", "cdp_click", "cdp_eval",
+}
+
+
+def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, read_only: bool = False) -> Dict[str, Any]:
     def _grab_image(region: Optional[List[int]] = None):
         from PIL import Image, ImageGrab
 
@@ -1016,7 +1203,7 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) ->
         proc = subprocess.run(exe, capture_output=True, text=True, timeout=timeout)
         return {"code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
-    return {
+    ns: Dict[str, Any] = {
         "screen_size": screen_size,
         "windows": windows,
         "active_window": active_window,
@@ -1053,6 +1240,24 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True) ->
         "click_element": click_element,
         "set_element_value": set_element_value,
         "wait_element": wait_element,
+        "read_file": read_file,
+        "write_file": write_file,
+        "list_dir": list_dir,
+        "cdp_tabs": cdp_tabs,
+        "cdp_navigate": cdp_navigate,
+        "cdp_eval": cdp_eval,
+        "cdp_click": cdp_click,
+        "cdp_text": cdp_text,
         "wait": wait,
         "time": time,
     }
+    if read_only:
+        def _make_guard(fn_name: str):
+            def _blocked(*_args, **_kwargs):
+                raise PermissionError(f"{fn_name}() is disabled in --read-only mode.")
+            return _blocked
+
+        for _name in _READ_ONLY_BLOCKED:
+            if _name in ns:
+                ns[_name] = _make_guard(_name)
+    return ns

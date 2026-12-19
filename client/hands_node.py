@@ -18,7 +18,9 @@ import os
 import platform
 import socket
 import sys
+import time
 import traceback
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import websockets
@@ -26,11 +28,24 @@ import websockets
 from hands_helpers import has_uiautomation, make_exec_namespace, screen_size
 
 
-def run_script(code: str, allow_shell: bool) -> Dict[str, Any]:
+def _append_audit(audit_path: str, entry: Dict[str, Any]) -> None:
+    if not audit_path:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(audit_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(audit_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def run_script(code: str, allow_shell: bool, read_only: bool = False) -> Dict[str, Any]:
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     screenshots: List[str] = []
-    ns = make_exec_namespace(screenshot_sink=screenshots, allow_shell=allow_shell)
+    ns = make_exec_namespace(screenshot_sink=screenshots, allow_shell=allow_shell, read_only=read_only)
 
     ok = True
     error_msg = ""
@@ -50,7 +65,14 @@ def run_script(code: str, allow_shell: bool) -> Dict[str, Any]:
     }
 
 
-async def node_loop(url: str, token: str, device_name: str, allow_shell: bool) -> None:
+async def node_loop(
+    url: str,
+    token: str,
+    device_name: str,
+    allow_shell: bool,
+    read_only: bool = False,
+    audit_log: str = "",
+) -> None:
     backoff = 2
     while True:
         try:
@@ -65,13 +87,17 @@ async def node_loop(url: str, token: str, device_name: str, allow_shell: bool) -
                     "screen": [w, h],
                     "python": platform.python_version(),
                     "uiautomation": has_uiautomation(),
+                    "read_only": read_only,
                 }))
                 welcome = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
                 if welcome.get("type") != "welcome":
                     raise RuntimeError(f"Unexpected handshake response: {welcome}")
 
                 backoff = 2
-                print(f"[hermes-hands] Connected! ({w}x{h}, uiautomation={has_uiautomation()}) — Press Ctrl+C to stop.")
+                print(
+                    f"[hermes-hands] Connected! ({w}x{h}, uiautomation={has_uiautomation()}, "
+                    f"read_only={read_only}, audit={bool(audit_log)}) — Press Ctrl+C to stop."
+                )
 
                 async for raw in ws:
                     msg = json.loads(raw)
@@ -79,9 +105,23 @@ async def node_loop(url: str, token: str, device_name: str, allow_shell: bool) -
                     if mtype == "exec":
                         req_id = msg.get("id", "")
                         code = msg.get("code", "")
-                        req_shell = bool(msg.get("allow_shell", True)) and allow_shell
+                        req_shell = bool(msg.get("allow_shell", True)) and allow_shell and not read_only
                         print(f"[hermes-hands] Executing script ({len(code)} chars, id={req_id[:8]})...")
-                        result = await asyncio.to_thread(run_script, code, req_shell)
+                        t0 = time.perf_counter()
+                        result = await asyncio.to_thread(run_script, code, req_shell, read_only)
+                        duration_ms = int((time.perf_counter() - t0) * 1000)
+                        _append_audit(audit_log, {
+                            "ts": datetime.now(timezone.utc).isoformat(),
+                            "id": req_id,
+                            "ok": result["ok"],
+                            "duration_ms": duration_ms,
+                            "read_only": read_only,
+                            "allow_shell": req_shell,
+                            "code_len": len(code),
+                            "code_preview": code[:400],
+                            "screenshots": len(result["screenshots"]),
+                            "error_preview": result["error"][:300] if result["error"] else "",
+                        })
                         await ws.send(json.dumps({
                             "type": "exec_result",
                             "id": req_id,
@@ -101,7 +141,10 @@ def main() -> None:
     parser.add_argument("--url", default=os.environ.get("HERMES_HANDS_URL", ""), help="Relay WebSocket URL (e.g. ws://vps:18765 or wss://hands.example.com)")
     parser.add_argument("--token", default=os.environ.get("HERMES_HANDS_TOKEN", ""), help="Shared relay secret token")
     parser.add_argument("--name", default=os.environ.get("HERMES_HANDS_NAME", socket.gethostname()), help="Device name shown in Hermes")
+    default_audit = os.path.join(os.path.expanduser("~"), ".hermes-hands", "audit.jsonl")
     parser.add_argument("--no-shell", action="store_true", help="Disable shell() helper on this PC for extra safety")
+    parser.add_argument("--read-only", action="store_true", help="Allow only read/inspection helpers (block mouse, keyboard, shell, file writes, CDP mutations)")
+    parser.add_argument("--audit-log", default=default_audit, help="Path to JSONL audit log (pass empty string to disable)")
     args = parser.parse_args()
 
     if not args.url:
@@ -109,7 +152,14 @@ def main() -> None:
         sys.exit(2)
 
     try:
-        asyncio.run(node_loop(args.url, args.token, args.name, allow_shell=not args.no_shell))
+        asyncio.run(node_loop(
+            args.url,
+            args.token,
+            args.name,
+            allow_shell=not args.no_shell,
+            read_only=args.read_only,
+            audit_log=args.audit_log,
+        ))
     except KeyboardInterrupt:
         print("\n[hermes-hands] Bye!")
 

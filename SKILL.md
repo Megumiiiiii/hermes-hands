@@ -67,6 +67,23 @@ Prefer these over blind coordinates whenever a window exposes accessible control
 - `set_element_value(value, name=..., ...)` -> sets a text/combo value through the UI Automation `ValuePattern`
 - `wait_element(name=..., timeout=15)` -> polls until the element appears
 
+### Direct File Ops
+- `read_file(path, max_bytes=200000, encoding="utf-8")` -> reads a local text file directly without spawning PowerShell (truncates cleanly with `... [truncated]`)
+- `write_file(path, content, append=False, encoding="utf-8")` -> creates parent directories if needed and writes/appends text; returns `{"ok": True, "path", "bytes"}`
+- `list_dir(path=".", limit=200)` -> lists entries `[{"name", "is_dir", "size"}]`
+
+### Browser Controller (CDP)
+Launch Chrome/Edge with `--remote-debugging-port=9222` to control tabs via DOM/JS instead of guessing coordinates:
+- `cdp_tabs(port=9222)` -> `[{"id", "title", "url", "ws_url"}]`
+- `cdp_navigate(url, tab=None, port=9222, wait_sec=1.0)` -> navigates matching tab (or first page tab)
+- `cdp_click(selector, tab=None, port=9222)` -> scrolls `document.querySelector(selector)` into view and clicks it
+- `cdp_text(selector="body", tab=None, port=9222, max_chars=12000)` -> extracts element `innerText`
+- `cdp_eval(js, tab=None, port=9222, await_promise=True, timeout=10.0)` -> runs JS via `Runtime.evaluate`
+
+### Guardrails & Audit Log (Client-side)
+- Start `hands_node.py` with `--read-only` to allow only inspection helpers (blocks mouse/keyboard/shell/file writes/CDP mutations).
+- Every `hands_exec` request is appended locally to `~/.hermes-hands/audit.jsonl` (override with `--audit-log <path>`, or disable with `--audit-log ""`).
+
 ## Best Practices
 1. Start by checking `windows()` or `screenshot()` before clicking blindly.
 2. Prefer `find_elements` / `click_element` / `wait_element` over coordinates; use `focus_window(...)` + `hotkey(...)` or `screen()` element centres for UIs with no accessibility tree.

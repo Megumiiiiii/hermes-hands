@@ -12,10 +12,12 @@ Your laptop connects **outbound** over an authenticated WebSocket to your VPS He
   - `click(x, y)`, `double_click(x, y)`, `right_click(x, y)`, `move(x, y)`, `move_rel(dx, dy)`, `drag(...)`, `scroll(...)`
   - `type_text(text)` (Unicode-safe Win32 `SendInput`), `press(key)`, `key_down(key)`, `key_up(key)`, `hold_key(key, ms)`, `hotkey(*keys)`
   - `run_chunk(actions)` (Lumine 2–style local action-chunking / timeline execution with zero per-step network lag)
+  - `read_file()`, `write_file()`, `list_dir()` (direct file ops without spawning PowerShell)
+  - `cdp_tabs()`, `cdp_navigate()`, `cdp_click()`, `cdp_text()`, `cdp_eval()` (Chromium DevTools Protocol browser control)
   - `open_app(target)`, `clipboard_get()`, `clipboard_set(text)`, `shell(cmd)`, `wait(sec)`
 - **`hands_devices`** — lists all online PCs connected to your Hermes VPS.
 - **Built-in Approval Safety** — `pre_tool_call` hook asks for confirmation before every `hands_exec` (works in Icyteru, HermesMate, Telegram, and CLI!).
-- **Auto-reconnect + Instant Kill-Switch** — `Ctrl+C` on the laptop disconnects immediately; `--no-shell` disables `shell()` if you only want GUI actions.
+- **Auto-reconnect + Instant Kill-Switch** — `Ctrl+C` on the laptop disconnects immediately; `--no-shell` disables `shell()`, `--read-only` allows inspection only, and every call is logged locally to `~/.hermes-hands/audit.jsonl`.
 
 ---
 
