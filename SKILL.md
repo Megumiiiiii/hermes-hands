@@ -78,6 +78,18 @@ One call gives screenshot + numbered boxes + element map (closest thing to cua-d
 
 Workflow: `see()` → read the map/numbered image → `click_mark(7)` (or `click_element` / `set_element_value` when you know the name without looking). If the UI exposes no accessibility tree (games, canvas) → `see()` still gives the picture; fall back to `click(x, y)` from it.
 
+### Visual Settle & Fuzzy Targets (Echo/Freefall ports)
+
+- `wait_stable(timeout=1.2, stable=0.3, first=0.12, sample=0.1, diff=0.015, region=None)` -> blocks until the screen stops moving. 256×160 gray signature; any block delta > `diff` resets a `stable`-second quiet timer; nothing changed after `first` = settled. Returns `{"settled", "changed", "waited_s"}`. Use after click/navigate instead of fixed sleeps.
+- `wait_change(timeout=2.0, diff=0.015, sample=0.1, first=0.1, region=None)` -> baseline then wait until something changes (`{"changed", "waited_s"}`), good for confirming a click actually did something.
+- `resolve_target(text, window=None, control_type=None, depth=8, limit=30, threshold=0.5)` -> fuzzy match a loose description (`"tombol simpan"`, `"search field"`) to the best UIAutomation element. Token credit: exact / prefix / SequenceMatcher ≥0.86; generic UI words (button, field, tombol, klik, …) alone never match; interactive types get +0.05. Returns `{"matched", "best": {name, type, center, rect, score}, "candidates": [...], "scanned"}`. Then use `click_element(name=best.name)` or click `best.center`.
+
+### Secrets & audit redaction (node)
+
+- Write `{{secret:NAME}}` in code instead of a literal secret. The node resolves it from env `HERMES_HANDS_SECRET_<NAME>` (upper-case, `-` → `_`) **right before exec**; the placeholder (never the value) is what lands in the audit log. Missing var → error before running.
+- `~/.hermes-hands/audit.jsonl` now redacts `password=…`, `token:…`, `bearer …`, `sk-…`, `ghp_…` etc. in `code_preview` and `error_preview`.
+- Never print resolved secrets — stdout is not redacted.
+
 ### Direct File Ops
 - `read_file(path, max_bytes=200000, encoding="utf-8")` -> reads a local text file directly without spawning PowerShell (truncates cleanly with `... [truncated]`)
 - `write_file(path, content, append=False, encoding="utf-8")` -> creates parent directories if needed and writes/appends text; returns `{"ok": True, "path", "bytes"}`

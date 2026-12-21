@@ -11,12 +11,15 @@ import ctypes.wintypes as wt
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import uuid
+from difflib import SequenceMatcher
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
@@ -1218,6 +1221,99 @@ def _collect_ui(window: Optional[str] = None, depth: int = 8, limit: int = 48,
     return out[:max(1, int(limit))]
 
 
+
+# ---------------------------------------------------------------------------
+# Fuzzy target resolution (Echo/Freefall resolve.py scoring port)
+# ---------------------------------------------------------------------------
+
+_GENERIC_UI = {
+    "the", "a", "an", "of", "to", "in", "on", "at", "and", "or", "for", "with",
+    "button", "btn", "tombol", "field", "kolom", "box", "kotak", "menu", "item",
+    "tab", "klik", "click", "press", "pilih", "select", "open", "buka", "window",
+    "jendela", "screen", "layar", "icon", "ikon", "link", "tautan",
+}
+_INTERACTIVE_NAMES_LOWER = {
+    "button", "edit", "combobox", "checkbox", "radiobutton", "hyperlink",
+    "tabitem", "listitem", "menuitem", "treeitem", "slider", "spinner",
+}
+
+
+def _fz_words(text: Any) -> List[str]:
+    try:
+        t = str(text or "").lower()
+        s = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()
+    except Exception:
+        s = str(text or "").lower()
+    return [w for w in re.split(r"[^a-z0-9]+", s) if w]
+
+
+def _fz_credit(w: str, cw: set) -> float:
+    if w in cw:
+        return 1.0
+    for x in cw:
+        if len(x) > 2 and (x.startswith(w) or w.startswith(x)):
+            return 1.0
+    if len(w) >= 4:
+        for x in cw:
+            if len(x) >= 4 and abs(len(x) - len(w)) <= 2:
+                try:
+                    if SequenceMatcher(None, w, x).ratio() >= 0.86:
+                        return 0.85
+                except Exception:
+                    pass
+    return 0.0
+
+
+def _score_el(target_words: List[str], el: Dict[str, Any]) -> float:
+    cw = set(_fz_words(str(el.get("name") or "") + " " + str(el.get("type") or "")))
+    sig = [w for w in target_words if w not in _GENERIC_UI]
+    if sig:
+        hit = sum(_fz_credit(w, cw) for w in sig)
+        if hit <= 0.0:
+            return 0.0
+        need = 0.75 if len(sig) >= 3 else 0.85
+        if (hit / len(sig)) < need:
+            return 0.0
+    elif len(target_words) >= 2:
+        if sum(_fz_credit(w, cw) for w in target_words) < len(target_words) - 0.15:
+            return 0.0
+    hit = sum(_fz_credit(w, cw) for w in target_words)
+    s = hit / max(1, len(target_words))
+    if str(el.get("type") or "").lower() in _INTERACTIVE_NAMES_LOWER:
+        s = min(1.0, s + 0.05)
+    r = el.get("rect") or [0, 0, 0, 0]
+    if len(r) != 4 or r[2] - r[0] <= 0 or r[3] - r[1] <= 0:
+        return 0.0
+    return min(s, 1.0)
+
+
+def resolve_target(text: str, window: Optional[str] = None, control_type: Optional[str] = None,
+                   depth: int = 8, limit: int = 30, threshold: float = 0.5) -> Dict[str, Any]:
+    """Resolve a loose description ("tombol simpan", "search field") to the best UI element.
+
+    Port of Echo/Freefall resolve.py AX scoring: token credit over distinguishing
+    words; generic UI words alone never match; interactive types get a bonus.
+    Returns best + candidates with score, rect and center.
+    """
+    target_words = _fz_words(text)
+    els = _collect_ui(window=window, depth=depth, limit=max(1, int(limit)))
+    if control_type:
+        ct = str(control_type).strip().lower()
+        ct = ct[:-7] if ct.endswith("control") else ct
+        typed = [e for e in els if str(e.get("type") or "").lower() == ct]
+        if typed:
+            els = typed
+    scored = []
+    for el in els:
+        sc = _score_el(target_words, el)
+        if sc >= float(threshold):
+            scored.append((sc, el))
+    scored.sort(key=lambda p: (-p[0], p[1].get("rect", [0, 0])[1], p[1].get("rect", [0, 0])[0]))
+    cands = [dict(el, score=round(sc, 3)) for sc, el in scored[:5]]
+    return {"ok": True, "matched": bool(cands), "best": cands[0] if cands else None,
+            "candidates": cands, "query": text, "scanned": len(els)}
+
+
 def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, read_only: bool = False) -> Dict[str, Any]:
     def _grab_image(region: Optional[List[int]] = None):
         from PIL import Image, ImageGrab
@@ -1275,6 +1371,56 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
             if i < n - 1:
                 time.sleep(delay)
         return f"burst captured ({n} frames @ {delay:.2f}s)"
+
+    def _settle_sig(region: Optional[List[int]] = None):
+        from PIL import Image
+        img = _grab_image(region)
+        return img.convert("L").resize((256, 160), Image.Resampling.BOX)
+
+    def wait_stable(timeout: float = 1.2, stable: float = 0.3, first: float = 0.12,
+                    sample: float = 0.1, diff: float = 0.015,
+                    region: Optional[List[int]] = None) -> Dict[str, Any]:
+        """Block until the screen settles (Echo settle.py port).
+
+        Samples a 256x160 gray signature every `sample` s; any block whose gray
+        delta exceeds `diff` (0..1) resets the quiet timer.  Nothing moving after
+        `first` s counts as settled; after a change, require `stable` s quiet.
+        """
+        from PIL import ImageChops
+        t0 = time.monotonic()
+        deadline = t0 + max(0.05, float(timeout))
+        quiet_until = t0 + max(0.0, float(first))
+        prev = _settle_sig(region)
+        changed = False
+        while time.monotonic() < deadline:
+            time.sleep(max(0.02, min(float(sample), max(0.0, deadline - time.monotonic()))))
+            cur = _settle_sig(region)
+            if ImageChops.difference(prev, cur).getextrema()[1] > 255 * float(diff):
+                changed = True
+                quiet_until = time.monotonic() + max(0.05, float(stable))
+            prev = cur
+            if time.monotonic() >= quiet_until:
+                return {"ok": True, "settled": True, "changed": changed,
+                        "waited_s": round(time.monotonic() - t0, 2)}
+        return {"ok": True, "settled": False, "changed": changed,
+                "waited_s": round(time.monotonic() - t0, 2), "timeout": True}
+
+    def wait_change(timeout: float = 2.0, diff: float = 0.015, sample: float = 0.1,
+                    first: float = 0.1, region: Optional[List[int]] = None) -> Dict[str, Any]:
+        """Capture a baseline, then wait until the screen changes (or timeout)."""
+        from PIL import ImageChops
+        t0 = time.monotonic()
+        deadline = t0 + max(0.05, float(timeout))
+        base = _settle_sig(region)
+        if first > 0:
+            time.sleep(min(float(first), max(0.0, deadline - time.monotonic())))
+        while True:
+            cur = _settle_sig(region)
+            if ImageChops.difference(base, cur).getextrema()[1] > 255 * float(diff):
+                return {"ok": True, "changed": True, "waited_s": round(time.monotonic() - t0, 2)}
+            if time.monotonic() >= deadline:
+                return {"ok": True, "changed": False, "waited_s": round(time.monotonic() - t0, 2), "timeout": True}
+            time.sleep(max(0.02, min(float(sample), max(0.0, deadline - time.monotonic()))))
 
     def shell(cmd: str, timeout: int = 30) -> Dict[str, Any]:
         if not allow_shell:
@@ -1363,6 +1509,9 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
         "screenshot": screenshot,
         "screenshot_fast": screenshot_fast,
         "screenshot_burst": screenshot_burst,
+        "wait_stable": wait_stable,
+        "wait_change": wait_change,
+        "resolve_target": resolve_target,
         "move": move,
         "move_rel": move_rel,
         "click": click,

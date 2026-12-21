@@ -16,6 +16,7 @@ import io
 import json
 import os
 import platform
+import re
 import socket
 import sys
 import time
@@ -41,6 +42,39 @@ def _append_audit(audit_path: str, entry: Dict[str, Any]) -> None:
         pass
 
 
+# --- secrets & audit redaction (Echo/Freefall secrets.py idea, kept in-process) ---
+_SECRET_PLACEHOLDER = re.compile(r"\{\{\s*secret:([A-Za-z0-9_\-]+)\s*\}\}")
+_REDACT_RULES = (
+    (re.compile(r"(?i)\b(password|passwd|passcode|pass|token|secret|api[_-]?key|apikey|otp|pin|cookie)\b\s*([=:])\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)"),
+     r"\1\2 [REDACTED]"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"), "[REDACTED]"),
+)
+
+
+def _redact(text: str) -> str:
+    out = str(text or "")
+    for rx, rep in _REDACT_RULES:
+        out = rx.sub(rep, out)
+    return out
+
+
+def _resolve_secrets(code: str) -> str:
+    """Replace {{secret:NAME}} with the resolved value right before execution.
+
+    Values come from node env vars HERMES_HANDS_SECRET_<NAME> (upper-case, '-' -> '_').
+    The placeholder stays in the audit log; the value never reaches it.
+    """
+    def sub(m):
+        name = m.group(1)
+        var = "HERMES_HANDS_SECRET_" + name.upper().replace("-", "_")
+        val = os.environ.get(var)
+        if val is None:
+            raise KeyError("missing secret %r: set %s in the node environment" % (name, var))
+        return val
+    return _SECRET_PLACEHOLDER.sub(sub, code)
+
+
 def run_script(code: str, allow_shell: bool, read_only: bool = False) -> Dict[str, Any]:
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -50,8 +84,12 @@ def run_script(code: str, allow_shell: bool, read_only: bool = False) -> Dict[st
     ok = True
     error_msg = ""
     try:
+        exec_code = _resolve_secrets(code)
+    except Exception as exc:
+        return {"ok": False, "stdout": "", "stderr": "", "error": str(exc), "screenshots": screenshots}
+    try:
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            exec(compile(code, "<hands_exec>", "exec"), ns, ns)
+            exec(compile(exec_code, "<hands_exec>", "exec"), ns, ns)
     except Exception:
         ok = False
         error_msg = traceback.format_exc()
@@ -118,9 +156,9 @@ async def node_loop(
                             "read_only": read_only,
                             "allow_shell": req_shell,
                             "code_len": len(code),
-                            "code_preview": code[:400],
+                            "code_preview": _redact(code[:400]),
                             "screenshots": len(result["screenshots"]),
-                            "error_preview": result["error"][:300] if result["error"] else "",
+                            "error_preview": _redact(result["error"][:300]) if result["error"] else "",
                         })
                         await ws.send(json.dumps({
                             "type": "exec_result",
