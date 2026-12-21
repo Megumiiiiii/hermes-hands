@@ -1377,9 +1377,23 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
         img = _grab_image(region)
         return img.convert("L").resize((256, 160), Image.Resampling.BOX)
 
+    def _win_region(window: Optional[str]) -> Optional[List[int]]:
+        if not window:
+            return None
+        try:
+            for w in windows():
+                if window.lower() in (w.get("title") or "").lower():
+                    r = w.get("rect") or []
+                    if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+                        return [int(r[0]), int(r[1]), int(r[2]), int(r[3])]
+        except Exception:
+            pass
+        return None
+
     def wait_stable(timeout: float = 1.2, stable: float = 0.3, first: float = 0.12,
                     sample: float = 0.1, diff: float = 0.015,
-                    region: Optional[List[int]] = None) -> Dict[str, Any]:
+                    region: Optional[List[int]] = None,
+                    window: Optional[str] = None) -> Dict[str, Any]:
         """Block until the screen settles (Echo settle.py port).
 
         Samples a 256x160 gray signature every `sample` s; any block whose gray
@@ -1387,6 +1401,8 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
         `first` s counts as settled; after a change, require `stable` s quiet.
         """
         from PIL import ImageChops
+        if region is None and window:
+            region = _win_region(window)
         t0 = time.monotonic()
         deadline = t0 + max(0.05, float(timeout))
         quiet_until = t0 + max(0.0, float(first))
@@ -1406,9 +1422,12 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
                 "waited_s": round(time.monotonic() - t0, 2), "timeout": True}
 
     def wait_change(timeout: float = 2.0, diff: float = 0.015, sample: float = 0.1,
-                    first: float = 0.1, region: Optional[List[int]] = None) -> Dict[str, Any]:
+                    first: float = 0.1, region: Optional[List[int]] = None,
+                    window: Optional[str] = None) -> Dict[str, Any]:
         """Capture a baseline, then wait until the screen changes (or timeout)."""
         from PIL import ImageChops
+        if region is None and window:
+            region = _win_region(window)
         t0 = time.monotonic()
         deadline = t0 + max(0.05, float(timeout))
         base = _settle_sig(region)
