@@ -80,8 +80,8 @@ Workflow: `see()` → read the map/numbered image → `click_mark(7)` (or `click
 
 ### Visual Settle & Fuzzy Targets (Echo/Freefall ports)
 
-- `wait_stable(timeout=1.2, stable=0.3, first=0.12, sample=0.1, diff=0.015, region=None)` -> blocks until the screen stops moving. 256×160 gray signature; any block delta > `diff` resets a `stable`-second quiet timer; nothing changed after `first` = settled. Returns `{"settled", "changed", "waited_s"}`. Use after click/navigate instead of fixed sleeps.
-- `wait_change(timeout=2.0, diff=0.015, sample=0.1, first=0.1, region=None)` -> baseline then wait until something changes (`{"changed", "waited_s"}`), good for confirming a click actually did something.
+- `wait_stable(timeout=1.2, stable=0.3, first=0.12, sample=0.1, diff=0.015, region=None, window=None)` -> blocks until the screen stops moving. 256×160 gray signature; any block delta > `diff` resets a `stable`-second quiet timer; nothing changed after `first` = settled. Returns `{"settled", "changed", "waited_s"}`. Use after click/navigate instead of fixed sleeps. Pass `window="Notepad"` (title substring) or `region=[l,t,r,b]` to diff only that area — a full-screen signature keeps changing while a video/animation plays (YouTube, avatars) and would never settle.
+- `wait_change(timeout=2.0, diff=0.015, sample=0.1, first=0.1, region=None, window=None)` -> baseline then wait until something changes (`{"changed", "waited_s"}`), good for confirming a click actually did something.
 - `resolve_target(text, window=None, control_type=None, depth=8, limit=30, threshold=0.5)` -> fuzzy match a loose description (`"tombol simpan"`, `"search field"`) to the best UIAutomation element. Token credit: exact / prefix / SequenceMatcher ≥0.86; generic UI words (button, field, tombol, klik, …) alone never match; interactive types get +0.05. Returns `{"matched", "best": {name, type, center, rect, score}, "candidates": [...], "scanned"}`. Then use `click_element(name=best.name)` or click `best.center`.
 
 ### Secrets & audit redaction (node)
