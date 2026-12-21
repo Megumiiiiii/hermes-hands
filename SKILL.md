@@ -67,6 +67,17 @@ Prefer these over blind coordinates whenever a window exposes accessible control
 - `set_element_value(value, name=..., ...)` -> sets a text/combo value through the UI Automation `ValuePattern`
 - `wait_element(name=..., timeout=15)` -> polls until the element appears
 
+### Perception — Set-of-Marks (`see`)
+
+One call gives screenshot + numbered boxes + element map (closest thing to cua-driver's SOM):
+
+- `see(window=None, max_items=48, depth=8, max_width=1280, quality=80, region=None)` -> captures the screen (or `[l,t,r,b]` region), draws a green box + number on each actionable UI element (UIAutomation), and **attaches the annotated image**. Returns `{"ok", "image": "WxH", "count", "marks": [{"i", "name", "type", "center", "rect"}], "window"}`.
+  - `window=None` → the foreground window; or pass a title substring to target a specific window (works even if covered).
+  - Read the numbers off the image and act:
+- `click_mark(i, button="left")` -> clicks the centre of mark `i` from the last `see()` (blocked in `--read-only` mode).
+
+Workflow: `see()` → read the map/numbered image → `click_mark(7)` (or `click_element` / `set_element_value` when you know the name without looking). If the UI exposes no accessibility tree (games, canvas) → `see()` still gives the picture; fall back to `click(x, y)` from it.
+
 ### Direct File Ops
 - `read_file(path, max_bytes=200000, encoding="utf-8")` -> reads a local text file directly without spawning PowerShell (truncates cleanly with `... [truncated]`)
 - `write_file(path, content, append=False, encoding="utf-8")` -> creates parent directories if needed and writes/appends text; returns `{"ok": True, "path", "bytes"}`

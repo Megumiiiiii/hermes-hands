@@ -1133,9 +1133,89 @@ _READ_ONLY_BLOCKED = {
     "move", "move_rel", "click", "double_click", "right_click", "drag", "scroll",
     "press", "key_down", "key_up", "hold_key", "hotkey", "type_text", "run_chunk",
     "open_app", "clipboard_set", "shell", "bg_start", "bg_kill",
-    "click_element", "set_element_value", "write_file",
+    "click_element", "click_mark", "set_element_value", "write_file",
     "cdp_navigate", "cdp_click", "cdp_eval",
 }
+
+
+# ---------------------------------------------------------------------------
+# Set-of-Marks perception
+# ---------------------------------------------------------------------------
+
+_INTERACTIVE_TYPES = (
+    "Button", "Edit", "ComboBox", "CheckBox", "RadioButton", "TabItem",
+    "ListItem", "MenuItem", "Hyperlink", "Slider", "Spinner", "TreeItem",
+    "DataItem", "SplitButton", "Thumb", "HeaderItem", "Document",
+)
+_LAST_MARKS: Dict[int, Dict[str, Any]] = {}
+
+
+def _collect_ui(window: Optional[str] = None, depth: int = 8, limit: int = 48,
+                timeout: float = 1.5) -> List[Dict[str, Any]]:
+    """Collect on-screen actionable UI elements (foreground or a named window)."""
+    auto = _uia()
+    if auto is None:
+        return []
+    _uia_init()
+    if window:
+        wc = auto.WindowControl(searchDepth=2, SubName=window)
+        if not wc.Exists(maxSearchSeconds=max(0.3, float(timeout))):
+            return []
+        root = wc
+    else:
+        try:
+            root = auto.GetForegroundControl()
+        except Exception:
+            root = None
+        if root is None:
+            try:
+                root = auto.GetRootControl()
+            except Exception:
+                return []
+
+    found: List[Dict[str, Any]] = []
+    budget = max(1, int(limit)) * 4
+
+    def walk(ctrl: Any, remaining: int) -> None:
+        if len(found) >= budget or remaining <= 0:
+            return
+        try:
+            kids = ctrl.GetChildren()
+        except Exception:
+            return
+        for ch in kids:
+            try:
+                name = (ch.Name or "").strip()
+                ctype = (ch.ControlTypeName or "").replace("Control", "")
+                r = ch.BoundingRectangle
+                x0, y0, x1, y1 = int(r.left), int(r.top), int(r.right), int(r.bottom)
+                w, h = x1 - x0, y1 - y0
+                if (name or ctype in _INTERACTIVE_TYPES) and w >= 6 and h >= 6 and w < 6000 and h < 4000:
+                    found.append({
+                        "name": name[:120], "type": ctype,
+                        "rect": [x0, y0, x1, y1], "center": [(x0 + x1) // 2, (y0 + y1) // 2],
+                    })
+                    if len(found) >= budget:
+                        return
+            except Exception:
+                pass
+            walk(ch, remaining - 1)
+
+    walk(root, max(1, int(depth)))
+    sw, sh = screen_size()
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for it in found:
+        x0, y0, x1, y1 = it["rect"]
+        if x1 <= 0 or y1 <= 0 or x0 >= sw or y0 >= sh:
+            continue
+        key = (x0 // 4, y0 // 4, x1 // 4, y1 // 4)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    out.sort(key=lambda it: (it["rect"][1], it["rect"][0]))
+    return out[:max(1, int(limit))]
 
 
 def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, read_only: bool = False) -> Dict[str, Any]:
@@ -1203,6 +1283,77 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
         proc = subprocess.run(exe, capture_output=True, text=True, timeout=timeout)
         return {"code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
+    def see(window: Optional[str] = None, max_items: int = 48, depth: int = 8,
+            max_width: int = 1280, quality: int = 80,
+            region: Optional[List[int]] = None) -> Dict[str, Any]:
+        """Screenshot with numbered marks + element map (Set-of-Marks).
+
+        Captures the screen (or region) with each actionable UI element boxed and
+        numbered, returns marks [{i, name, type, center, rect}] and attaches the
+        annotated image. Click marks later with click_mark(i).
+        """
+        from PIL import ImageDraw, ImageFont
+        items = _collect_ui(window=window, depth=depth, limit=max_items)
+        img = _grab_image(region)
+        sw, sh = screen_size()
+        ox = oy = 0
+        rw, rh = sw, sh
+        if region and len(region) == 4:
+            ox, oy, rx1, ry1 = [int(v) for v in region]
+            rw, rh = max(1, rx1 - ox), max(1, ry1 - oy)
+        if max_width and img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(img.height * ratio))))
+        scale = img.width / float(max(1, rw))
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("arialbd.ttf", 16)
+        except Exception:
+            font = ImageFont.load_default()
+
+        marks: List[Dict[str, Any]] = []
+        n = 0
+        for it in items:
+            x0, y0, x1, y1 = it["rect"]
+            bx0 = int((x0 - ox) * scale); by0 = int((y0 - oy) * scale)
+            bx1 = int((x1 - ox) * scale); by1 = int((y1 - oy) * scale)
+            if bx1 <= 0 or by1 <= 0 or bx0 >= img.width or by0 >= img.height:
+                continue
+            if bx1 - bx0 < 4 or by1 - by0 < 4:
+                continue
+            n += 1
+            color = (0, 230, 160)
+            draw.rectangle([bx0, by0, bx1, by1], outline=color, width=2)
+            label = str(n)
+            try:
+                tw = int(draw.textlength(label, font=font))
+            except Exception:
+                tw = 9 * len(label)
+            lx = max(0, min(bx0, img.width - tw - 6))
+            ly = max(0, by0 - 17)
+            draw.rectangle([lx, ly, lx + tw + 6, ly + 17], fill=color)
+            draw.text((lx + 2, ly + 1), label, fill=(0, 0, 0), font=font)
+            marks.append({"i": n, "name": it["name"], "type": it["type"],
+                          "center": it["center"], "rect": it["rect"]})
+        _LAST_MARKS.clear()
+        _LAST_MARKS.update({m["i"]: m for m in marks})
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        screenshot_sink.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+        return {"ok": True, "image": "%dx%d" % (img.width, img.height),
+                "count": len(marks), "marks": marks,
+                "window": window or "foreground"}
+
+    def click_mark(i: int, button: str = "left") -> Dict[str, Any]:
+        """Click the element numbered i by the last see() call."""
+        m = _LAST_MARKS.get(int(i))
+        if not m:
+            return {"ok": False, "error": "no mark %s; run see() first" % i,
+                    "count": len(_LAST_MARKS)}
+        cx, cy = m["center"]
+        click(int(cx), int(cy), button)
+        return {"ok": True, "clicked": m}
+
     ns: Dict[str, Any] = {
         "screen_size": screen_size,
         "windows": windows,
@@ -1240,6 +1391,8 @@ def make_exec_namespace(screenshot_sink: List[str], allow_shell: bool = True, re
         "click_element": click_element,
         "set_element_value": set_element_value,
         "wait_element": wait_element,
+        "see": see,
+        "click_mark": click_mark,
         "read_file": read_file,
         "write_file": write_file,
         "list_dir": list_dir,
